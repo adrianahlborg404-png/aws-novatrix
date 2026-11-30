@@ -140,9 +140,10 @@ Resources:
               WEBB=/var/www/html
               export AWS_DEFAULT_REGION=${AWS::Region}
 
-              # Misslyckas ett steg: tala om det for CloudFormation direkt
-              signal() { /opt/aws/bin/cfn-signal -e "$1" --stack ${AWS::StackName} --resource WebAsg --region ${AWS::Region} || true; }
-              trap 'signal 1' ERR
+              # Misslyckas ett steg: tala om det for CloudFormation direkt, med
+              # raden och kommandot som foll, sa att felet syns i stackens events.
+              signal() { /opt/aws/bin/cfn-signal -e "$1" -r "$2" --stack ${AWS::StackName} --resource WebAsg --region ${AWS::Region} || true; }
+              trap 'signal 1 "user data rad $LINENO: $BASH_COMMAND"' ERR
 
               # 1. Paket. Bara HTTPS (443) ar oppet ut.
               dnf install -y aws-cfn-bootstrap httpd php php-fpm php-mysqlnd php-gd \
@@ -159,10 +160,15 @@ Resources:
 
               # 3. WordPress. cp -n behaller filer som redan finns pa EFS,
               #    sa en ny server tar over teman, plugins och bilder.
+              #    Las pa EFS: startar flera servrar samtidigt kopierar de en
+              #    i taget, annars krockar de nar de skapar samma mappar.
               cd /tmp
               curl -sSLo wordpress.tar.gz https://wordpress.org/latest.tar.gz
               tar -xzf wordpress.tar.gz
+              exec 9>$WEBB/wp-content/.novatrix-installation.lock
+              flock -w 600 9
               cp -rn /tmp/wordpress/. $WEBB/
+              flock -u 9
               rm -rf /tmp/wordpress /tmp/wordpress.tar.gz
 
               # 4. wp-config.php: databasens losenord och nyckelfrot fran Secrets Manager
@@ -283,7 +289,7 @@ Resources:
                 sleep 5
               done
               [ "$KOD" = 200 ]
-              signal 0
+              signal 0 "WordPress svarar 200 pa $(hostname)"
             - EfsId:        !ImportValue { "Fn::Sub": "${Prefix}-efs-id" }
               DbHost:       !ImportValue { "Fn::Sub": "${Prefix}-db-endpoint" }
               SecretArn:    !ImportValue { "Fn::Sub": "${Prefix}-db-secret-arn" }

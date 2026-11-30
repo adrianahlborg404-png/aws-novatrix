@@ -28,6 +28,18 @@ ROLLBACK=()
 [ "${FELSOK:-0}" = 1 ] && ROLLBACK=(--disable-rollback)
 echo "Miljo: $PREFIX (parametrar fran $PARAMFIL)"
 
+# En stack som misslyckades redan forsta gangen star kvar i ROLLBACK_COMPLETE
+# och gar inte att uppdatera. Den ar tom, sa den tas bort innan nytt forsok.
+stada() {
+  local s
+  s=$(aws cloudformation describe-stacks --stack-name "$1" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || true)
+  if [ "$s" = ROLLBACK_COMPLETE ]; then
+    echo "    $1 misslyckades forra gangen (ROLLBACK_COMPLETE), tar bort den forst"
+    aws cloudformation delete-stack --stack-name "$1"
+    aws cloudformation wait stack-delete-complete --stack-name "$1"
+  fi
+}
+
 echo "==> 1/6 Validerar mallarna"
 for lager in natverk data webb; do
   aws cloudformation validate-template --template-body "file://$MALLAR/$lager.yaml" >/dev/null
@@ -48,6 +60,7 @@ fi
 echo "    $MIN_IP/32 ($KALLA)"
 
 echo "==> 3/6 Natverksstacken $PREFIX-natverk"
+stada "$PREFIX-natverk"
 aws cloudformation deploy "${ROLLBACK[@]}" \
   --stack-name "$PREFIX-natverk" \
   --template-file "$MALLAR/natverk.yaml" \
@@ -57,6 +70,7 @@ aws cloudformation deploy "${ROLLBACK[@]}" \
   --no-fail-on-empty-changeset
 
 echo "==> 4/6 Datastacken $PREFIX-data (forsta gangen 10-15 min, RDS tar langst tid)"
+stada "$PREFIX-data"
 aws cloudformation deploy "${ROLLBACK[@]}" \
   --stack-name "$PREFIX-data" \
   --template-file "$MALLAR/data.yaml" \
@@ -66,6 +80,7 @@ aws cloudformation deploy "${ROLLBACK[@]}" \
   --no-fail-on-empty-changeset
 
 echo "==> 5/6 Webbstacken $PREFIX-webb (ALB + Auto Scaling, vantar tills alla servrar signalerat, 5-10 min)"
+stada "$PREFIX-webb"
 aws cloudformation deploy "${ROLLBACK[@]}" \
   --stack-name "$PREFIX-webb" \
   --template-file "$MALLAR/webb.yaml" \
