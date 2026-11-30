@@ -6,7 +6,7 @@ Kursprojekt där företaget **Novatrix AB** flyttar sin webbplats till AWS. En m
 
 > Projekt inom utbildningen Moln- och virtualiseringsspecialist, Campus Mölndal.
 
-**Teknik:** AWS EC2 · AWS IAM · STS · S3 (livscykelregler) · VPC · subnät och route tables · internet gateway · NACL · Security groups · bastion host · VPC Flow Logs · CloudWatch Logs · RDS (MariaDB) · EFS · Secrets Manager · Application Load Balancer · Auto Scaling · SSM Run Command · CloudFormation (exports/imports, change sets, drift detection) · AWS CLI · CloudShell · SSM Parameter Store · user data (cloud-init) · Amazon Linux 2023 · Apache · PHP · WordPress · AWS Budgets · Bash · Git · GitHub Actions · ShellCheck · cfn-lint
+**Teknik:** AWS EC2 · AWS IAM · STS · S3 (livscykelregler) · VPC · subnät och route tables · internet gateway · NACL · Security groups · bastion host · VPC Flow Logs · CloudWatch Logs · RDS (MariaDB) · EFS · Secrets Manager · Application Load Balancer · Auto Scaling · SSM Run Command och State Manager · CloudWatch (agent, larm, dashboard, Logs Insights) · SNS · Lambda · EventBridge · CloudFormation (exports/imports, change sets, drift detection) · AWS CLI · CloudShell · SSM Parameter Store · user data (cloud-init) · Amazon Linux 2023 · Apache · PHP · WordPress · AWS Budgets · Bash · Git · GitHub Actions · ShellCheck · cfn-lint
 
 | Vecka | Tema | Mapp |
 |---|---|---|
@@ -16,6 +16,7 @@ Kursprojekt där företaget **Novatrix AB** flyttar sin webbplats till AWS. En m
 | v45 | Lagring och databas – WordPress mot RDS och EFS, backup till S3 med livscykelregel | [v45](./v45) |
 | v46 | IaC med CloudFormation – hela stacken som kod i tre lager, parametriserad, med CI i GitHub Actions | [v46](./v46) |
 | v47 | Skalbarhet och tillgänglighet – Application Load Balancer och Auto Scaling över två zoner, som kod | [v47](./v47) |
+| v48 | Monitorering och cloud native – CloudWatch-agent, central loggning, larm, dashboard och Lambda-canary, som kod | [v48](./v48) |
 
 Allt körs i **AWS CloudShell** i region **Stockholm (`eu-north-1`)**. Miljön rivs med `teardown.sh` efter varje arbetspass, och en budget i AWS Budgets (5 USD/mån) larmar innan något kostar.
 
@@ -307,6 +308,52 @@ bash teardown.sh
 ```
 
 **Filer:** [`natverk.yaml`](v47/cloudformation/natverk.yaml) · [`data.yaml`](v47/cloudformation/data.yaml) · [`webb.yaml`](v47/cloudformation/webb.yaml) · [`parametrar/`](v47/parametrar) · [`deploy.sh`](v47/scripts/deploy.sh) · [`verify.sh`](v47/scripts/verify.sh) · [`last.sh`](v47/scripts/last.sh) · [`fel.sh`](v47/scripts/fel.sh) · [`andring.sh`](v47/scripts/andring.sh) · [`teardown.sh`](v47/scripts/teardown.sh)
+
+---
+
+## v48 – Monitorering och cloud native
+
+Den skalbara lösningen från v47 övervakas nu centralt: CPU, minne, disk och loggar från alla servrar, larm till e-post och en dashboard. Dessutom finns en serverless canary som testar sajten utifrån. Allt ligger i en egen stack, `novatrix-overvakning`, ovanpå v47 och läser v47:s exports.
+
+```mermaid
+flowchart LR
+    subgraph ASG[Auto Scaling-grupp v47]
+      W1[WordPress + CloudWatch-agent]
+      W2[WordPress + CloudWatch-agent]
+    end
+    SSM[SSM State Manager<br/>installerar agenten] -.-> W1 & W2
+    W1 & W2 -->|minne, disk| CW[CloudWatch Metrics]
+    W1 & W2 -->|Apache, PHP, backup| L[CloudWatch Logs<br/>Logs Insights]
+    ALB[Load balancer] --> CW
+    RDS[(RDS)] --> CW
+    EB[EventBridge var 5:e min] --> LA[Lambda canary] -->|HTTP| ALB
+    LA -->|SiteUp, svarstid| CW
+    CW --> AL[9 larm] --> SNS[SNS] --> M[E-post]
+    CW --> D[Dashboard novatrix-drift]
+```
+
+**Byggt**
+
+| Del | Lösning |
+|---|---|
+| Agent | CloudWatch-agenten installeras med en SSM State Manager-association som riktar sig mot Auto Scaling-gruppens tagg. Den hamnar på alla servrar, även de som startas senare. Konfigurationen ligger i SSM Parameter Store. |
+| Mätvärden | CPU (EC2), minne och disk (agenten; EC2 mäter inte dessa själv), per server och för hela gruppen. Load balancern (trafik, 5xx, svarstid, friska servrar) och RDS (CPU, anslutningar, ledig lagring). |
+| Loggar | Apache access och error, PHP, cloud-init och backup till CloudWatch Logs, en logström per server, 7 dagars lagring. Sparade Logs Insights-frågor: anrop per server, mest efterfrågade sidor, fel och backuper. |
+| Larm | 9 larm till SNS och e-post: CPU, minne, disk, ohälsosam server, 5xx från load balancern, 5xx i Apache-loggarna (metric filter), databasens CPU och lagring, samt att sajten är nere enligt canaryn. |
+| Dashboard | `novatrix-drift`: larmstatus, trafik, antal servrar, svarstid, CPU, minne och disk, databas, canary och anrop per server ur loggarna. |
+| Cloud native | Lambda-funktion som EventBridge kör var 5:e minut. Den anropar sajten som en besökare och skickar `SiteUp` och svarstid till CloudWatch. |
+
+**Kör** (efter v47)
+```bash
+cd aws-novatrix/v48/scripts
+bash deploy.sh                    # bekräfta sedan prenumerationen i mejlet från AWS
+bash verify.sh                    # agenten, loggar, larm, canary och dashboard
+bash verify.sh --testlarm         # skickar ett testlarm till e-posten
+bash loggar.sh                    # kör de sparade loggfrågorna
+bash teardown.sh                  # övervakningen och hela v47
+```
+
+**Filer:** [`overvakning.yaml`](v48/cloudformation/overvakning.yaml) · [`parametrar/`](v48/parametrar) · [`deploy.sh`](v48/scripts/deploy.sh) · [`verify.sh`](v48/scripts/verify.sh) · [`loggar.sh`](v48/scripts/loggar.sh) · [`teardown.sh`](v48/scripts/teardown.sh)
 
 ---
 
