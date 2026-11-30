@@ -6,7 +6,7 @@ Kursprojekt där företaget **Novatrix AB** flyttar sin webbplats till AWS. En m
 
 > Projekt inom utbildningen Moln- och virtualiseringsspecialist, Campus Mölndal.
 
-**Teknik:** AWS EC2 · AWS IAM · STS · S3 (livscykelregler) · VPC · subnät och route tables · internet gateway · NACL · Security groups · bastion host · VPC Flow Logs · CloudWatch Logs · RDS (MariaDB) · EFS · Secrets Manager · CloudFormation (exports/imports, change sets, drift detection) · AWS CLI · CloudShell · SSM Parameter Store · user data (cloud-init) · Amazon Linux 2023 · Apache · PHP · WordPress · AWS Budgets · Bash · Git · GitHub Actions · ShellCheck · cfn-lint
+**Teknik:** AWS EC2 · AWS IAM · STS · S3 (livscykelregler) · VPC · subnät och route tables · internet gateway · NACL · Security groups · bastion host · VPC Flow Logs · CloudWatch Logs · RDS (MariaDB) · EFS · Secrets Manager · Application Load Balancer · Auto Scaling · SSM Run Command · CloudFormation (exports/imports, change sets, drift detection) · AWS CLI · CloudShell · SSM Parameter Store · user data (cloud-init) · Amazon Linux 2023 · Apache · PHP · WordPress · AWS Budgets · Bash · Git · GitHub Actions · ShellCheck · cfn-lint
 
 | Vecka | Tema | Mapp |
 |---|---|---|
@@ -15,6 +15,7 @@ Kursprojekt där företaget **Novatrix AB** flyttar sin webbplats till AWS. En m
 | v44 | Nätverk och säkerhet – eget VPC, publika/privata subnät, NACL:er, security groups och bastion (defense in depth) | [v44](./v44) |
 | v45 | Lagring och databas – WordPress mot RDS och EFS, backup till S3 med livscykelregel | [v45](./v45) |
 | v46 | IaC med CloudFormation – hela stacken som kod i tre lager, parametriserad, med CI i GitHub Actions | [v46](./v46) |
+| v47 | Skalbarhet och tillgänglighet – Application Load Balancer och Auto Scaling över två zoner, som kod | [v47](./v47) |
 
 Allt körs i **AWS CloudShell** i region **Stockholm (`eu-north-1`)**. Miljön rivs med `teardown.sh` efter varje arbetspass, och en budget i AWS Budgets (5 USD/mån) larmar innan något kostar.
 
@@ -258,6 +259,54 @@ bash teardown.sh                  # webb -> data -> nätverk
 **Resultat:** hela stacken byggdes från ett tomt konto med `deploy.sh` på cirka 15 minuter. `verify.sh` gav **35 OK, 1 FEL**. Felet var drift på key pairen: CloudFormation förväntar sig stackens taggar (`Projekt`, `Miljo`) men sätter dem inte på key pairs. Ingen ändring hade gjorts utanför koden, och taggarna står nu direkt i mallen. Ändringen för Delmoment 4 (CPU-larmet `WebCpuAlarm`) infördes via commit, CI och change set.
 
 **Filer:** [`natverk.yaml`](v46/cloudformation/natverk.yaml) · [`data.yaml`](v46/cloudformation/data.yaml) · [`webb.yaml`](v46/cloudformation/webb.yaml) · [`parametrar/`](v46/parametrar) · [`deploy.sh`](v46/scripts/deploy.sh) · [`verify.sh`](v46/scripts/verify.sh) · [`andring.sh`](v46/scripts/andring.sh) · [`teardown.sh`](v46/scripts/teardown.sh) · [`ci.yml`](.github/workflows/ci.yml) · [`iac.svg`](v46/docs/iac.svg)
+
+---
+
+## v47 – Skalbarhet och tillgänglighet (ALB och Auto Scaling)
+
+WordPress körs nu på en **grupp** servrar i stället för en. En Application Load Balancer tar emot all trafik och skickar den bara till servrar som klarar dess health check. En Auto Scaling-grupp håller 2–4 servrar igång över två zoner, skalar efter CPU och byter ut servrar som slutar svara. Allt är kod, byggt på v46-mallarna.
+
+```mermaid
+flowchart LR
+    U[Besökare] -->|HTTP 80| ALB[Application Load Balancer<br/>zon a + zon b]
+    ALB -->|health check /| A[WordPress<br/>zon a]
+    ALB -->|health check /| B[WordPress<br/>zon b]
+    ALB -.->|vid last| C[WordPress<br/>3:e och 4:e]
+    subgraph ASG[Auto Scaling-grupp 2-4 servrar, mål 50 % CPU]
+      A
+      B
+      C
+    end
+    A & B & C --> DB[(RDS)]
+    A & B & C --> EFS[(EFS wp-content)]
+```
+
+**Byggt**
+
+| Del | Lösning |
+|---|---|
+| Launch template | Beskriver en WordPress-server: AMI från SSM, IMDSv2, detaljerad övervakning (CPU varje minut), roll och user data. Varje ny server blir identisk. |
+| Auto Scaling | Min 2 (en per zon), max 4. Target tracking håller snitt-CPU runt 50 %. Health check-typ ELB: en server som load balancern underkänner byts ut. |
+| Load balancer | Internetvänd ALB i båda zonerna. Health check på `/` var 10:e sekund (200 eller 302 godkänns), 2 missar ger ingen trafik. |
+| Nätverk | Nytt publikt webbsubnät i zon b (`10.0.3.0/24`). Webbservrarna tar bara emot HTTP från load balancerns security group, aldrig direkt från internet. |
+| Utrullning | Rolling update: när mallen ändras byts servrarna ut en i taget, och varje ny server måste signalera (`cfn-signal`) att WordPress fungerar. |
+| Flera servrar | Gemensamma WordPress-nycklar från Secrets Manager (annars blir inloggningen ogiltig mellan servrar). Backupen skriver dagens fil, så att flera servrar inte skapar dubletter. |
+| Styrning | SSM Run Command i stället för SSH. `verify.sh`, `last.sh` och `fel.sh` når servrarna utan att öppna några portar. |
+
+**Varför publika subnät och inte NAT gateway:** servrarna behöver nå internet för paket och WordPress. En NAT gateway kostar cirka 40 USD i månaden plus trafik, vilket är mer än hela övriga miljön. Därför ligger servrarna i publika subnät, men security groupen släpper bara in trafik från load balancern. I produktion hade de legat i privata subnät bakom en NAT gateway, eller använt VPC endpoints. Då har de ingen publik adress alls, och ett misstag i en security group kan inte exponera dem.
+
+**Kör**
+```bash
+cd aws-novatrix/v47/scripts
+bash deploy.sh <DIN-PUBLIKA-IP>   # nätverk -> data -> webb (ALB + ASG), 15-25 min
+# öppna adressen som skrivs ut och installera WordPress
+bash verify.sh                    # stackar, ALB, fördelning över servrar och zoner, ASG, servrarna inifrån
+bash last.sh                      # CPU-last i 8 min, följer utskalningen
+bash fel.sh                       # en server kraschar, sajten anropas varannan sekund under tiden
+bash teardown.sh
+```
+
+**Filer:** [`natverk.yaml`](v47/cloudformation/natverk.yaml) · [`data.yaml`](v47/cloudformation/data.yaml) · [`webb.yaml`](v47/cloudformation/webb.yaml) · [`parametrar/`](v47/parametrar) · [`deploy.sh`](v47/scripts/deploy.sh) · [`verify.sh`](v47/scripts/verify.sh) · [`last.sh`](v47/scripts/last.sh) · [`fel.sh`](v47/scripts/fel.sh) · [`andring.sh`](v47/scripts/andring.sh) · [`teardown.sh`](v47/scripts/teardown.sh)
 
 ---
 
