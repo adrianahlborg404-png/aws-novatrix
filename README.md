@@ -294,7 +294,27 @@ flowchart LR
 | Flera servrar | Gemensamma WordPress-nycklar från Secrets Manager (annars blir inloggningen ogiltig mellan servrar). Backupen skriver dagens fil, så att flera servrar inte skapar dubletter. |
 | Styrning | SSM Run Command i stället för SSH. `verify.sh`, `last.sh` och `fel.sh` når servrarna utan att öppna några portar. |
 
-**Varför publika subnät och inte NAT gateway:** servrarna behöver nå internet för paket och WordPress. En NAT gateway kostar cirka 40 USD i månaden plus trafik, vilket är mer än hela övriga miljön. Därför ligger servrarna i publika subnät, men security groupen släpper bara in trafik från load balancern. I produktion hade de legat i privata subnät bakom en NAT gateway, eller använt VPC endpoints. Då har de ingen publik adress alls, och ett misstag i en security group kan inte exponera dem.
+**Varför publika subnät och inte NAT gateway:** servrarna behöver nå internet för paket och WordPress. En NAT gateway kostar drygt 30 USD i månaden plus en avgift per GB trafik, och för hög tillgänglighet behövs en per zon, alltså två. Det hade gjort hela miljön nästan dubbelt så dyr (se kostnadsberäkningen nedan). Därför ligger servrarna i publika subnät, men security groupen släpper bara in trafik från load balancern. I produktion hade de legat i privata subnät bakom en NAT gateway, eller använt VPC endpoints. Då har de ingen publik adress alls, och ett misstag i en security group kan inte exponera dem.
+
+**Kostnadsberäkning** ([AWS Pricing Calculator](https://calculator.aws/#/estimate?id=fd22111b4626babcad03f21ba25125fedd8f0418), Europe (Stockholm), On-Demand, gjord 2026-11-30)
+
+Antaganden: allt står uppe hela månaden (730 timmar), liten trafik (cirka 1 anrop per sekund, några GB i månaden), ingen Free Tier-rabatt.
+
+| Del | USD/mån |
+|---|---:|
+| 2 webbservrar `t3.micro`, 8 GB `gp3`, detaljerad övervakning | 21,31 |
+| Publika IPv4, 5 st (2 webb, bastion, 2 för ALB) | 18,25 |
+| Application Load Balancer | 17,70 |
+| RDS MariaDB `db.t3.micro`, Single-AZ, 20 GB `gp3` | 14,81 |
+| Bastion `t3.micro` | 8,55 |
+| Secrets Manager, 2 hemligheter | 0,81 |
+| EFS, 1 GB | 0,42 |
+| S3 backup, 1 GB | 0,02 |
+| **Normal last (2 webbservrar)** | **81,87** |
+| Vid uppskalning: +2 webbservrar och +2 IPv4 | +28,61 |
+| **Fullt uppskalat (4 webbservrar hela månaden)** | **110,48** |
+
+Uppskalat är ett tak: gruppen skalar bara ut under topparna och tillbaka efteråt, så verklig kostnad hamnar mellan 82 och 110 USD. De största posterna är webbservrarna, de publika IPv4-adresserna och load balancern. Två NAT gateways för privata subnät hade lagt till drygt 60 USD plus trafik. Under kursen står miljön bara uppe några timmar åt gången, cirka 0,11 USD i timmen.
 
 **Kör**
 ```bash

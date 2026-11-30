@@ -17,8 +17,8 @@ Description: >-
 #   - NACL-reglerna for databas, EFS och bastion galler bada webbsubnaten.
 #
 # Varfor webbservrarna ligger i publika subnat: de behover na internet
-# (paket, WordPress, AWS-tjanster) och en NAT gateway kostar cirka 40 USD
-# i manaden. Security groupen slapper bara in trafik fran load balancern,
+# (paket, WordPress, AWS-tjanster) och en NAT gateway kostar drygt 30 USD
+# i manaden plus trafik, en per zon behovs. Security groupen slapper bara in trafik fran load balancern,
 # sa servrarna gar inte att na direkt. I produktion hade de legat i
 # privata subnat bakom en NAT gateway, se dokumentationen.
 #
