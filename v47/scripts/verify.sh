@@ -14,6 +14,7 @@
 # =============================================================
 set -uo pipefail
 export AWS_DEFAULT_REGION="eu-north-1"
+export TZ="Europe/Stockholm"   # CloudShell gar pa UTC, skriv ut svensk tid
 cd "$(dirname "$0")" || exit 1
 
 PARAMFIL="../parametrar/novatrix.env"
@@ -148,7 +149,7 @@ done
 echo "    Kor en backup pa en server..."
 pa_server "${FRISKA_IDS[0]}" "systemctl start novatrix-backup.service; tail -1 /var/log/novatrix-backup.log" | sed 's/^/    /'
 IDAG="backup/wordpress-$(date -u +%Y%m%d).sql.gz"
-resultat "Dagens backup finns i S3 ($IDAG)"              JA "$(aws s3api head-object --bucket "$BUCKET" --key "$IDAG" >/dev/null 2>&1 && echo JA || echo NEJ)"
+resultat "Dagens backup i S3 (${IDAG#backup/})"              JA "$(aws s3api head-object --bucket "$BUCKET" --key "$IDAG" >/dev/null 2>&1 && echo JA || echo NEJ)"
 
 echo ""
 echo "==> Sammanfattning: ${OK} OK, ${FEL} FEL"

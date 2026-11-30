@@ -14,6 +14,7 @@
 # =============================================================
 set -uo pipefail
 export AWS_DEFAULT_REGION="eu-north-1"
+export TZ="Europe/Stockholm"   # CloudShell gar pa UTC, skriv ut svensk tid
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=../parametrar/novatrix.env
 source "../parametrar/novatrix.env"
@@ -91,6 +92,6 @@ echo "    Servrar som svarade (antal anrop):"
 awk '$2 ~ /^i-/ {print $2, $3}' "$LOGG" | sort | uniq -c | sed 's/^/      /'
 echo ""
 echo "==> Auto Scalings logg"
-aws autoscaling describe-scaling-activities --auto-scaling-group-name "$ASG" --max-items 2 \
-  --query 'Activities[].[StartTime,StatusCode,Description,Cause]' --output text \
+aws autoscaling describe-scaling-activities --auto-scaling-group-name "$ASG" \
+  --query 'Activities[:2].[StartTime,StatusCode,Description,Cause]' --output text \
   | sed -e 's/^/    /' -e 's/\t/\n      /g'

@@ -10,6 +10,7 @@
 # =============================================================
 set -uo pipefail
 export AWS_DEFAULT_REGION="eu-north-1"
+export TZ="Europe/Stockholm"   # CloudShell gar pa UTC, skriv ut svensk tid
 cd "$(dirname "$0")" || exit 1
 
 PARAMFIL="../parametrar/novatrix.env"

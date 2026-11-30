@@ -327,7 +327,14 @@ bash fel.sh                       # en server kraschar, sajten anropas varannan 
 bash teardown.sh
 ```
 
-**Filer:** [`natverk.yaml`](v47/cloudformation/natverk.yaml) · [`data.yaml`](v47/cloudformation/data.yaml) · [`webb.yaml`](v47/cloudformation/webb.yaml) · [`parametrar/`](v47/parametrar) · [`deploy.sh`](v47/scripts/deploy.sh) · [`verify.sh`](v47/scripts/verify.sh) · [`last.sh`](v47/scripts/last.sh) · [`fel.sh`](v47/scripts/fel.sh) · [`andring.sh`](v47/scripts/andring.sh) · [`teardown.sh`](v47/scripts/teardown.sh)
+**Svar på last och fel utan handpåläggning**
+- **Last:** snitt-CPU över 50 % → CloudWatch-larmet från target tracking → desired höjs → nya servrar startar från launch templaten, installerar WordPress, monterar EFS, hämtar hemligheterna och läggs till bakom load balancern när health checken går igenom. När lasten är borta skalar gruppen ner en server i taget, och load balancern tömmer varje server på pågående anrop i 30 sekunder innan den stängs.
+- **Fel:** en server som inte svarar på health checken får ingen trafik. Auto Scaling ersätter den i samma zon, så att gruppen förblir spridd över båda zonerna.
+- **Ny version:** en ändring i launch templaten rullas ut med rolling update, en server i taget, och varje ny server måste signalera att WordPress fungerar innan nästa byts.
+
+**Resultat:** första deployen misslyckades. Två servrar som startade samtidigt kopierade WordPress till samma EFS och krockade, så en skickade FAILURE och webbstacken rullades tillbaka. Det rättades med ett lås på EFS (`flock`). Efter det byggdes allt från repot. `verify.sh` gav **26 OK, 0 FEL** (20 anrop fördelades 9/11 över två servrar i två zoner). `last.sh`: CPU 100 % → gruppen gick från 2 till 4 servrar på 3 minuter och skalade ner till 2 igen efter cirka 25 minuter. `fel.sh`: en server terminerades hårt. Load balancern slutade använda den efter 33 s, ersättaren var frisk efter 153 s och 78 av 84 anrop lyckades. De 6 som misslyckades kom under de första 25 sekunderna, innan load balancern hade märkt felet.
+
+**Filer:** [`natverk.yaml`](v47/cloudformation/natverk.yaml) · [`data.yaml`](v47/cloudformation/data.yaml) · [`webb.yaml`](v47/cloudformation/webb.yaml) · [`parametrar/`](v47/parametrar) · [`deploy.sh`](v47/scripts/deploy.sh) · [`verify.sh`](v47/scripts/verify.sh) · [`last.sh`](v47/scripts/last.sh) · [`fel.sh`](v47/scripts/fel.sh) · [`andring.sh`](v47/scripts/andring.sh) · [`teardown.sh`](v47/scripts/teardown.sh) · [`arkitektur.svg`](v47/docs/arkitektur.svg)
 
 ---
 
@@ -384,3 +391,6 @@ bash teardown.sh                  # övervakningen och hela v47
 | v42 | User data körs bara vid första start. Hårdkoda inte det som ändras, som AMI-ID. Skript ska tåla att köras igen. |
 | v43 | En roll ger tillfälliga credentials, inte fasta nycklar. Att anta en roll kräver både identitetspolicy och trust policy. Least privilege handlar om resurser och villkor, inte bara actions. Testa nekat lika noga som tillåtet. |
 | v44 | Publikt eller privat bestäms av routing. NACL (stateless, kan neka) och security groups (stateful, pekar på varandra) kompletterar varandra. Begränsa utgående trafik också. Internet skannar öppna portar inom minuter. |
+| v45 | Hanterade tjänster (RDS, EFS) tar bort drift men kräver att man tänker på nätverk och åtkomst. Lösenord hör hemma i Secrets Manager, inte i filer. En backup som inte är testad är ingen backup. |
+| v46 | Med IaC blir miljön reproducerbar. Change sets visar vad som händer innan det körs. "Klar" ska betyda fungerande (`cfn-signal`). Drift detection hittar ändringar som gjorts vid sidan av koden. |
+| v47 | Fler servrar ger nya problem: delad lagring kräver lås, sessioner kräver samma nycklar. En hård krasch ger några sekunders fel innan health checken märker det, medan en planerad inskalning töms utan fel. Kostnaden styrs mest av antalet servrar och publika IPv4-adresser. |
