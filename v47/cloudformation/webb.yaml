@@ -1,0 +1,440 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Novatrix webblager v47: skalbart och hogtillgangligt. Stack: <prefix>-webb.
+  Application Load Balancer med health checks framfor en Auto Scaling-grupp
+  med WordPress-servrar i tva zoner, launch template, skalning efter CPU,
+  rullande utrullning och bastion. Kraver natverks- och datastacken.
+
+# =============================================================
+# Lager 3 av 3: natverk -> data -> webb.
+#
+# Fran en server (v46) till en grupp (v47):
+#   - Launch template: beskriver EN WordPress-server. Alla servrar som
+#     Auto Scaling startar blir identiska.
+#   - Auto Scaling-grupp: haller 2-4 servrar igang over tva zoner.
+#     Skalar ut nar snitt-CPU gar over CpuTarget och in igen nar lasten
+#     sjunker. En server som slutar svara byts ut automatiskt.
+#   - Application Load Balancer: en adress utat, fordelar trafiken och
+#     skickar bara till servrar som klarar health checken.
+#   - Rullande utrullning: andras mallen (t.ex. user data) byts servrarna
+#     ut en i taget, och varje ny server maste signalera att WordPress
+#     fungerar innan nasta byts. Sajten ar uppe hela tiden.
+#
+# Inga manuella steg: key pair, wp-config.php (losenord och gemensamma
+# nycklar fran Secrets Manager) och registrering i load balancern sker
+# automatiskt for varje ny server.
+# =============================================================
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: novatrix
+    AllowedPattern: "[a-z][a-z0-9-]*"
+    Description: Samma prefix som natverks- och datastacken
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  AsgMin:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    Description: Minst tva servrar, en per zon, for hog tillganglighet
+  AsgMax:
+    Type: Number
+    Default: 4
+    MaxValue: 6
+    Description: Tak for utskalning, satter ocksa ett tak for kostnaden
+  CpuTarget:
+    Type: Number
+    Default: 50
+    MinValue: 20
+    MaxValue: 90
+    Description: Mal for genomsnittlig CPU i gruppen (procent)
+
+Resources:
+  # ---------------------------------------------------------
+  # Rollen: lasa databasens hemlighet och nyckelfrot, skriva backup.
+  # AmazonSSMManagedInstanceCore gor att servrarna kan styras med
+  # SSM (Run Command, Session Manager). verify.sh och belastningstestet
+  # anvander det, och v48 installerar CloudWatch-agenten den vagen.
+  # ---------------------------------------------------------
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-web-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Policies:
+        - PolicyName: las-hemligheter
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !ImportValue { "Fn::Sub": "${Prefix}-db-secret-arn" }
+                  - !ImportValue { "Fn::Sub": "${Prefix}-wp-salt-arn" }
+        - PolicyName: skriv-backup
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub
+                  - "arn:aws:s3:::${Bucket}/backup/*"
+                  - Bucket: !ImportValue { "Fn::Sub": "${Prefix}-backup-bucket" }
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-web-role" }]
+
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${Prefix}-web-role"
+      Roles: [!Ref WebRole]
+
+  KeyPair:
+    Type: AWS::EC2::KeyPair
+    Properties:
+      KeyName: !Sub "${Prefix}-key"
+      KeyType: ed25519
+      # Stackens taggar satts inte automatiskt pa key pairs (se v46)
+      Tags:
+        - { Key: Name, Value: !Sub "${Prefix}-key" }
+        - { Key: Projekt, Value: novatrix }
+        - { Key: Miljo, Value: !Ref Prefix }
+
+  # ---------------------------------------------------------
+  # Launch template: ritningen for en WordPress-server
+  # ---------------------------------------------------------
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${Prefix}-web"
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyPair
+        IamInstanceProfile: { Arn: !GetAtt WebInstanceProfile.Arn }
+        SecurityGroupIds:
+          - !ImportValue { "Fn::Sub": "${Prefix}-web-sg-id" }
+        MetadataOptions: { HttpTokens: required, HttpEndpoint: enabled, InstanceMetadataTags: enabled }
+        Monitoring: { Enabled: true }      # CPU varje minut, sa att skalningen reagerar snabbare
+        TagSpecifications:
+          - ResourceType: volume
+            Tags: [{ Key: Name, Value: !Sub "${Prefix}-web-disk" }]
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # Kors en gang nar en ny server startar. Logg: /var/log/cloud-init-output.log
+              set -euo pipefail
+              WEBB=/var/www/html
+              export AWS_DEFAULT_REGION=${AWS::Region}
+
+              # Misslyckas ett steg: tala om det for CloudFormation direkt
+              signal() { /opt/aws/bin/cfn-signal -e "$1" --stack ${AWS::StackName} --resource WebAsg --region ${AWS::Region} || true; }
+              trap 'signal 1' ERR
+
+              # 1. Paket. Bara HTTPS (443) ar oppet ut.
+              dnf install -y aws-cfn-bootstrap httpd php php-fpm php-mysqlnd php-gd \
+                php-mbstring php-xml mariadb105 amazon-efs-utils jq
+
+              # 2. EFS pa wp-content: delas av alla servrar i gruppen
+              mkdir -p $WEBB/wp-content
+              echo "${EfsId}:/ $WEBB/wp-content efs _netdev,noresvport,tls 0 0" >> /etc/fstab
+              for i in $(seq 1 20); do
+                mount -a && mountpoint -q $WEBB/wp-content && break
+                echo "EFS inte klar an (forsok $i), vantar 15 s"; sleep 15
+              done
+              mountpoint -q $WEBB/wp-content
+
+              # 3. WordPress. cp -n behaller filer som redan finns pa EFS,
+              #    sa en ny server tar over teman, plugins och bilder.
+              cd /tmp
+              curl -sSLo wordpress.tar.gz https://wordpress.org/latest.tar.gz
+              tar -xzf wordpress.tar.gz
+              cp -rn /tmp/wordpress/. $WEBB/
+              rm -rf /tmp/wordpress /tmp/wordpress.tar.gz
+
+              # 4. wp-config.php: databasens losenord och nyckelfrot fran Secrets Manager
+              cat > /etc/novatrix.conf <<EOF
+              DB_HOST="${DbHost}"
+              SECRET_ARN="${SecretArn}"
+              BACKUP_BUCKET="${BackupBucket}"
+              export AWS_DEFAULT_REGION="${AWS::Region}"
+              EOF
+              chmod 600 /etc/novatrix.conf
+              hamta() {
+                local v=""
+                for i in $(seq 1 10); do
+                  v=$(aws secretsmanager get-secret-value --secret-id "$1" --query SecretString --output text 2>/dev/null) && break
+                  sleep 5
+                done
+                [ -n "$v" ] || return 1
+                printf '%s' "$v"
+              }
+              HEMLIGHET=$(hamta "${SecretArn}")
+              FRO=$(hamta "${SaltArn}")
+              DB_USER=$(jq -r .username <<<"$HEMLIGHET")
+              DB_PASS=$(jq -r .password <<<"$HEMLIGHET")
+              # Samma fro pa alla servrar ger samma nycklar, sa inloggningen
+              # fungerar oavsett vilken server load balancern valjer.
+              nyckel() { printf '%s' "$FRO:$1" | sha256sum | cut -d' ' -f1; }
+              cat > $WEBB/wp-config.php <<EOF
+              <?php
+              // Skapad av user data (v47). Hemligheterna kommer fran AWS Secrets Manager.
+              define( 'DB_NAME',     'wordpress' );
+              define( 'DB_USER',     '$DB_USER' );
+              define( 'DB_PASSWORD', '$DB_PASS' );
+              define( 'DB_HOST',     '${DbHost}' );
+              define( 'DB_CHARSET',  'utf8mb4' );
+              define( 'DB_COLLATE',  '' );
+              define( 'AUTH_KEY',         '$(nyckel AUTH_KEY)' );
+              define( 'SECURE_AUTH_KEY',  '$(nyckel SECURE_AUTH_KEY)' );
+              define( 'LOGGED_IN_KEY',    '$(nyckel LOGGED_IN_KEY)' );
+              define( 'NONCE_KEY',        '$(nyckel NONCE_KEY)' );
+              define( 'AUTH_SALT',        '$(nyckel AUTH_SALT)' );
+              define( 'SECURE_AUTH_SALT', '$(nyckel SECURE_AUTH_SALT)' );
+              define( 'LOGGED_IN_SALT',   '$(nyckel LOGGED_IN_SALT)' );
+              define( 'NONCE_SALT',       '$(nyckel NONCE_SALT)' );
+              \$table_prefix = 'wp_';
+              // Adressen som besokaren anvande, dvs load balancerns DNS-namn
+              if ( ! empty( \$_SERVER['HTTP_HOST'] ) ) {
+                define( 'WP_HOME',    'http://' . \$_SERVER['HTTP_HOST'] );
+                define( 'WP_SITEURL', 'http://' . \$_SERVER['HTTP_HOST'] );
+              }
+              define( 'FS_METHOD', 'direct' );
+              define( 'WP_DEBUG', false );
+              if ( ! defined( 'ABSPATH' ) ) { define( 'ABSPATH', __DIR__ . '/' ); }
+              require_once ABSPATH . 'wp-settings.php';
+              EOF
+              unset HEMLIGHET DB_PASS FRO
+              chown -R apache:apache $WEBB
+              chmod 640 $WEBB/wp-config.php
+
+              # 5. Vilken server svarade? Visar att load balancern sprider trafiken.
+              TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+              md() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+              printf '%s %s %s\n' "$(md instance-id)" "$(md placement/availability-zone)" "$(md local-ipv4)" > $WEBB/server.txt
+
+              # 6. Backup av databasen till S3 varje natt. Filnamnet ar dagens
+              #    datum, sa nar flera servrar kor backupen samma natt skriver
+              #    de over samma fil i stallet for att skapa dubletter.
+              cat > /usr/local/bin/novatrix-mysql <<'EOF'
+              #!/bin/bash
+              # sudo /usr/local/bin/novatrix-mysql mysql -e "SHOW TABLES" wordpress
+              set -euo pipefail
+              source /etc/novatrix.conf
+              H=$(aws secretsmanager get-secret-value --secret-id "$SECRET_ARN" --query SecretString --output text)
+              CNF=$(mktemp); chmod 600 "$CNF"; trap 'rm -f "$CNF"' EXIT
+              printf '[client]\nhost=%s\nuser=%s\npassword=%s\n' \
+                "$DB_HOST" "$(jq -r .username <<<"$H")" "$(jq -r .password <<<"$H")" > "$CNF"
+              VERKTYG="$1"; shift
+              "$VERKTYG" --defaults-extra-file="$CNF" "$@"
+              EOF
+              cat > /usr/local/bin/novatrix-backup <<'EOF'
+              #!/bin/bash
+              # Dumpar WordPress-databasen till S3. Livscykelregeln raderar gamla filer.
+              set -euo pipefail
+              source /etc/novatrix.conf
+              FIL="wordpress-$(date -u +%Y%m%d).sql.gz"
+              TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+              /usr/local/bin/novatrix-mysql mysqldump --single-transaction --routines --triggers wordpress | gzip > "$TMP/$FIL"
+              aws s3 cp "$TMP/$FIL" "s3://$BACKUP_BUCKET/backup/$FIL" --only-show-errors
+              echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Backup klar: s3://$BACKUP_BUCKET/backup/$FIL ($(du -h "$TMP/$FIL" | cut -f1))" \
+                | tee -a /var/log/novatrix-backup.log
+              EOF
+              chmod 700 /usr/local/bin/novatrix-mysql /usr/local/bin/novatrix-backup
+              cat > /etc/systemd/system/novatrix-backup.service <<'EOF'
+              [Unit]
+              Description=Backup av Novatrix WordPress-databas till S3
+              After=network-online.target
+              [Service]
+              Type=oneshot
+              ExecStart=/usr/local/bin/novatrix-backup
+              EOF
+              cat > /etc/systemd/system/novatrix-backup.timer <<'EOF'
+              [Unit]
+              Description=Backup av databasen varje natt kl 02:00 svensk tid
+              [Timer]
+              OnCalendar=*-*-* 02:00:00 Europe/Stockholm
+              Persistent=true
+              [Install]
+              WantedBy=timers.target
+              EOF
+              systemctl daemon-reload
+              systemctl enable --now php-fpm httpd novatrix-backup.timer
+
+              # 7. Sjalvtest: installationssidan svarar 200 bara om WordPress
+              #    nar databasen. Forst da raknas servern som klar.
+              KOD=000
+              for i in $(seq 1 24); do
+                KOD=$(curl -s -o /dev/null -w '%{http_code}' -L http://localhost/wp-admin/install.php || true)
+                [ "$KOD" = 200 ] && break
+                sleep 5
+              done
+              [ "$KOD" = 200 ]
+              signal 0
+            - EfsId:        !ImportValue { "Fn::Sub": "${Prefix}-efs-id" }
+              DbHost:       !ImportValue { "Fn::Sub": "${Prefix}-db-endpoint" }
+              SecretArn:    !ImportValue { "Fn::Sub": "${Prefix}-db-secret-arn" }
+              SaltArn:      !ImportValue { "Fn::Sub": "${Prefix}-wp-salt-arn" }
+              BackupBucket: !ImportValue { "Fn::Sub": "${Prefix}-backup-bucket" }
+
+  # ---------------------------------------------------------
+  # Application Load Balancer: en adress utat, i bada zonerna
+  # ---------------------------------------------------------
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${Prefix}-alb"
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets:
+        - !ImportValue { "Fn::Sub": "${Prefix}-public-subnet-id" }
+        - !ImportValue { "Fn::Sub": "${Prefix}-public-subnet-b-id" }
+      SecurityGroups:
+        - !ImportValue { "Fn::Sub": "${Prefix}-alb-sg-id" }
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-alb" }]
+
+  # Health check var 10:e sekund. Tva missar i rad (20 s) och servern
+  # far ingen trafik. 302 ar ok: fore installationen skickar WordPress
+  # vidare till installationssidan.
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Prefix}-web-tg"
+      VpcId: !ImportValue { "Fn::Sub": "${Prefix}-vpc-id" }
+      TargetType: instance
+      Protocol: HTTP
+      Port: 80
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /
+      Matcher: { HttpCode: "200,302" }
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-web-tg" }]
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - { Type: forward, TargetGroupArn: !Ref WebTargetGroup }
+
+  # ---------------------------------------------------------
+  # Auto Scaling-gruppen
+  # ---------------------------------------------------------
+  WebAsg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: HttpListener
+    CreationPolicy:
+      ResourceSignal: { Count: !Ref AsgMin, Timeout: PT15M }   # varje server signalerar sjalv
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT15M
+        WaitOnResourceSignals: true
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance, AlarmNotification, ScheduledActions]
+    Properties:
+      AutoScalingGroupName: !Sub "${Prefix}-web-asg"
+      MinSize: !Ref AsgMin
+      MaxSize: !Ref AsgMax
+      DesiredCapacity: !Ref AsgMin
+      VPCZoneIdentifier:
+        - !ImportValue { "Fn::Sub": "${Prefix}-public-subnet-id" }
+        - !ImportValue { "Fn::Sub": "${Prefix}-public-subnet-b-id" }
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebLaunchTemplate
+        Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
+      TargetGroupARNs: [!Ref WebTargetGroup]
+      HealthCheckType: ELB              # load balancerns health check avgor om servern ar frisk
+      HealthCheckGracePeriod: 300       # tid for user data innan health checken raknas
+      MetricsCollection:
+        - Granularity: 1Minute          # gruppens matvarden i CloudWatch (anvands i v48)
+      Tags:
+        - { Key: Name, Value: !Sub "${Prefix}-web", PropagateAtLaunch: true }
+        - { Key: Roll, Value: webb, PropagateAtLaunch: true }
+
+  # Skala efter CPU: Auto Scaling lagger till eller tar bort servrar for
+  # att halla snittet nara CpuTarget. Utskalning gar fort, inskalning
+  # forsiktigt (cirka 15 minuter under malet).
+  CpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebAsg
+      PolicyType: TargetTrackingScaling
+      EstimatedInstanceWarmup: 180
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: !Ref CpuTarget
+
+  # ---------------------------------------------------------
+  # Bastion: enda vagen in for SSH, som i v44-v46
+  # ---------------------------------------------------------
+  BastionLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${Prefix}-bastion"
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyPair
+        SecurityGroupIds:
+          - !ImportValue { "Fn::Sub": "${Prefix}-bastion-sg-id" }
+        MetadataOptions: { HttpTokens: required, HttpEndpoint: enabled }
+
+  Bastion:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref BastionLaunchTemplate
+        Version: !GetAtt BastionLaunchTemplate.LatestVersionNumber
+      SubnetId: !ImportValue { "Fn::Sub": "${Prefix}-mgmt-subnet-id" }
+      Tags:
+        - { Key: Name, Value: !Sub "${Prefix}-bastion" }
+        - { Key: Roll, Value: bastion }
+
+Outputs:
+  WebUrl:
+    Description: WordPress via load balancern
+    Value: !Sub "http://${Alb.DNSName}"
+  AlbDnsName:
+    Value: !GetAtt Alb.DNSName
+    Export: { Name: !Sub "${Prefix}-alb-dns" }
+  AlbFullName:
+    Description: Dimensionen LoadBalancer i CloudWatch
+    Value: !GetAtt Alb.LoadBalancerFullName
+    Export: { Name: !Sub "${Prefix}-alb-full-name" }
+  TargetGroupFullName:
+    Description: Dimensionen TargetGroup i CloudWatch
+    Value: !GetAtt WebTargetGroup.TargetGroupFullName
+    Export: { Name: !Sub "${Prefix}-tg-full-name" }
+  TargetGroupArn:   { Value: !Ref WebTargetGroup }
+  AsgName:
+    Value: !Ref WebAsg
+    Export: { Name: !Sub "${Prefix}-asg-name" }
+  WebRoleName:
+    Value: !Ref WebRole
+    Export: { Name: !Sub "${Prefix}-web-role-name" }
+  LaunchTemplateId: { Value: !Ref WebLaunchTemplate }
+  BastionPublicIp:  { Value: !GetAtt Bastion.PublicIp }
+  KeyPairId:        { Value: !GetAtt KeyPair.KeyPairId }
