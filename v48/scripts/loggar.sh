@@ -29,13 +29,13 @@ fraga() {  # rubrik loggrupper(kommaseparerade) fraga
     | jq -r '.results[] | map(select(.field != "@ptr") | "\(.field)=\(.value)") | join("  ")' | sed 's/^/    /'
 }
 
-for q in $(aws logs describe-query-definitions --query-definition-name-prefix "$PREFIX/" \
-             --query 'queryDefinitions[].queryDefinitionId' --output text); do
-  NAMN=$(aws logs describe-query-definitions --query-definition-name-prefix "$PREFIX/" \
-    --query "queryDefinitions[?queryDefinitionId=='$q'].name | [0]" --output text)
-  GRUPPER=$(aws logs describe-query-definitions --query-definition-name-prefix "$PREFIX/" \
-    --query "queryDefinitions[?queryDefinitionId=='$q'].logGroupNames | [0]" --output text | tr '\t' ',')
-  FRAGA=$(aws logs describe-query-definitions --query-definition-name-prefix "$PREFIX/" \
-    --query "queryDefinitions[?queryDefinitionId=='$q'].queryString | [0]" --output text)
-  fraga "$NAMN" "$GRUPPER" "$FRAGA"
+# De sparade fragorna heter "<prefix>/...". AWS tillater inte att prefixet
+# slutar med "/", sa vi hamtar pa "<prefix>" och filtrerar sedan med jq.
+DEF=$(aws logs describe-query-definitions --query-definition-name-prefix "$PREFIX" --output json) || exit 1
+ANTAL=$(jq --arg p "$PREFIX/" '[.queryDefinitions[] | select(.name | startswith($p))] | length' <<<"$DEF")
+[ "$ANTAL" -gt 0 ] || { echo "Inga sparade fragor for $PREFIX. Kor deploy.sh forst."; exit 1; }
+echo "Novatrix v48 - $ANTAL sparade loggfragor i Logs Insights"
+for i in $(seq 0 $((ANTAL - 1))); do
+  Q=$(jq -c --arg p "$PREFIX/" "[.queryDefinitions[] | select(.name | startswith(\$p))] | sort_by(.name) | .[$i]" <<<"$DEF")
+  fraga "$(jq -r .name <<<"$Q")" "$(jq -r '.logGroupNames | join(",")' <<<"$Q")" "$(jq -r .queryString <<<"$Q")"
 done
