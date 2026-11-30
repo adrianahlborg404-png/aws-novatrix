@@ -1,0 +1,490 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Novatrix natverkslager v47 (v46 + skalbarhet). Stack: <prefix>-natverk.
+  VPC med publika webbsubnat i TVA zoner for load balancer och Auto Scaling,
+  mgmt-subnat for bastion, privata subnat for databas och EFS, NACL:er,
+  security groups (internet -> ALB -> webb -> databas/EFS) och VPC Flow Logs.
+
+# =============================================================
+# Lager 1 av 3: natverk -> data -> webb.
+#
+# Nytt i v47 jamfort med v46:
+#   - Ett andra publikt webbsubnat i zon b (10.0.3.0/24). En Application
+#     Load Balancer kraver subnat i minst tva zoner, och Auto Scaling
+#     sprider webbservrarna over bada.
+#   - Security group for load balancern. Webbservrarna tar nu BARA emot
+#     HTTP fran load balancern, aldrig direkt fran internet.
+#   - NACL-reglerna for databas, EFS och bastion galler bada webbsubnaten.
+#
+# Varfor webbservrarna ligger i publika subnat: de behover na internet
+# (paket, WordPress, AWS-tjanster) och en NAT gateway kostar cirka 40 USD
+# i manaden. Security groupen slapper bara in trafik fran load balancern,
+# sa servrarna gar inte att na direkt. I produktion hade de legat i
+# privata subnat bakom en NAT gateway, se dokumentationen.
+#
+# Skydd i flera lager, som i v44 och v46:
+#   1. Subnat och routing  - bara publika subnat har vag till internet
+#   2. NACL per subnat     - grovt filter, stateless
+#   3. Security groups     - kedjan internet -> alb -> webb -> db/efs,
+#                            och min IP -> bastion -> webb
+#   4. VPC Flow Logs
+# =============================================================
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: novatrix
+    AllowedPattern: "[a-z][a-z0-9-]*"
+    Description: Namnprefix for alla resurser och exports
+  MyIp:
+    Type: String
+    AllowedPattern: "(\\d{1,3}\\.){3}\\d{1,3}/32"
+    Description: Publik adress till DIN dator, den enda som far SSH:a till bastion
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    AllowedPattern: "(\\d{1,3}\\.){3}\\d{1,3}/16"
+    Description: VPC:ts adressomrade, maste vara ett /16
+  DbPort:
+    Type: Number
+    Default: 3306
+  FlowLogDays:
+    Type: Number
+    Default: 3
+    AllowedValues: [1, 3, 5, 7, 14, 30]
+
+Resources:
+  # ---------------------------------------------------------
+  # VPC och internet gateway
+  # ---------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-vpc" }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-igw" }]
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # ---------------------------------------------------------
+  # Subnat (/24-block ur VpcCidr):
+  #   1  publikt webb, zon a   10.0.1.0/24   ALB + webbservrar
+  #   3  publikt webb, zon b   10.0.3.0/24   ALB + webbservrar  (nytt i v47)
+  #   2  publikt mgmt, zon a   10.0.2.0/24   bastion
+  #   11 privat, zon a         10.0.11.0/24  RDS, EFS
+  #   12 privat, zon b         10.0.12.0/24  RDS, EFS
+  # ---------------------------------------------------------
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 16, 8]]
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-public-web-a" }, { Key: Niva, Value: publik }]
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Select [3, !Cidr [!Ref VpcCidr, 16, 8]]
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-public-web-b" }, { Key: Niva, Value: publik }]
+
+  MgmtSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 16, 8]]
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-public-mgmt" }, { Key: Niva, Value: publik }]
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Select [11, !Cidr [!Ref VpcCidr, 16, 8]]
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-private-a" }, { Key: Niva, Value: privat }]
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Select [12, !Cidr [!Ref VpcCidr, 16, 8]]
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-private-b" }, { Key: Niva, Value: privat }]
+
+  # ---------------------------------------------------------
+  # Routing: publika subnat har vag till internet, privata inte
+  # ---------------------------------------------------------
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-public-rt" }]
+
+  InternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnet, RouteTableId: !Ref PublicRouteTable }
+  PublicSubnetBRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable }
+  MgmtSubnetRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref MgmtSubnet, RouteTableId: !Ref PublicRouteTable }
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-private-rt" }]
+  PrivateSubnetARoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRouteTable }
+  PrivateSubnetBRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRouteTable }
+
+  # ---------------------------------------------------------
+  # NACL:er (stateless). Svarstrafik maste tillatas separat.
+  # Webb-NACL:en delas av bada webbsubnaten, dar bade ALB-noderna
+  # och webbservrarna ligger.
+  # ---------------------------------------------------------
+  PublicNacl:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-public-nacl" }]
+
+  NaclInHttp:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 100, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: 0.0.0.0/0, PortRange: { From: 80, To: 80 } }
+  NaclInHttps:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 110, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: 0.0.0.0/0, PortRange: { From: 443, To: 443 } }
+  NaclInSshFranMgmt:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 120, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: !GetAtt MgmtSubnet.CidrBlock, PortRange: { From: 22, To: 22 } }
+  NaclInSvar:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 130, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: 0.0.0.0/0, PortRange: { From: 32768, To: 65535 } }
+  # Nytt i v47: ALB-noderna anvander portar fran 1024 och uppat mot
+  # webbservrarna. Svaren inifran VPC:t maste darfor slappas in.
+  NaclInSvarInifran:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 140, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: !Ref VpcCidr, PortRange: { From: 1024, To: 65535 } }
+  NaclOutSvar:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 100, Protocol: 6, RuleAction: allow, Egress: true,
+                  CidrBlock: 0.0.0.0/0, PortRange: { From: 1024, To: 65535 } }
+  NaclOutHttps:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 110, Protocol: 6, RuleAction: allow, Egress: true,
+                  CidrBlock: 0.0.0.0/0, PortRange: { From: 443, To: 443 } }
+  # ALB -> webbservrar pa port 80 inom VPC:t
+  NaclOutHttpInifran:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 120, Protocol: 6, RuleAction: allow, Egress: true,
+                  CidrBlock: !Ref VpcCidr, PortRange: { From: 80, To: 80 } }
+
+  PublicSubnetNacl:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref PublicSubnet, NetworkAclId: !Ref PublicNacl }
+  PublicSubnetBNacl:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref PublicSubnetB, NetworkAclId: !Ref PublicNacl }
+
+  MgmtNacl:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-mgmt-nacl" }]
+
+  MgmtNaclInSshMinIp:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref MgmtNacl, RuleNumber: 100, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: !Ref MyIp, PortRange: { From: 22, To: 22 } }
+  MgmtNaclInSvarFranWebbA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref MgmtNacl, RuleNumber: 110, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: !GetAtt PublicSubnet.CidrBlock, PortRange: { From: 32768, To: 65535 } }
+  MgmtNaclInSvarFranWebbB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref MgmtNacl, RuleNumber: 120, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: !GetAtt PublicSubnetB.CidrBlock, PortRange: { From: 32768, To: 65535 } }
+  MgmtNaclOutSvarMinIp:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref MgmtNacl, RuleNumber: 100, Protocol: 6, RuleAction: allow, Egress: true,
+                  CidrBlock: !Ref MyIp, PortRange: { From: 1024, To: 65535 } }
+  MgmtNaclOutSshTillWebbA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref MgmtNacl, RuleNumber: 110, Protocol: 6, RuleAction: allow, Egress: true,
+                  CidrBlock: !GetAtt PublicSubnet.CidrBlock, PortRange: { From: 22, To: 22 } }
+  MgmtNaclOutSshTillWebbB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref MgmtNacl, RuleNumber: 120, Protocol: 6, RuleAction: allow, Egress: true,
+                  CidrBlock: !GetAtt PublicSubnetB.CidrBlock, PortRange: { From: 22, To: 22 } }
+
+  MgmtSubnetNacl:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref MgmtSubnet, NetworkAclId: !Ref MgmtNacl }
+
+  # De privata subnaten: bara fran webbsubnaten, bara databas och EFS
+  PrivateNacl:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-private-nacl" }]
+
+  PrivateNaclInDbA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PrivateNacl, RuleNumber: 100, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: !GetAtt PublicSubnet.CidrBlock, PortRange: { From: !Ref DbPort, To: !Ref DbPort } }
+  PrivateNaclInEfsA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PrivateNacl, RuleNumber: 110, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: !GetAtt PublicSubnet.CidrBlock, PortRange: { From: 2049, To: 2049 } }
+  PrivateNaclInDbB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PrivateNacl, RuleNumber: 120, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: !GetAtt PublicSubnetB.CidrBlock, PortRange: { From: !Ref DbPort, To: !Ref DbPort } }
+  PrivateNaclInEfsB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PrivateNacl, RuleNumber: 130, Protocol: 6, RuleAction: allow, Egress: false,
+                  CidrBlock: !GetAtt PublicSubnetB.CidrBlock, PortRange: { From: 2049, To: 2049 } }
+  PrivateNaclOutSvarA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PrivateNacl, RuleNumber: 100, Protocol: 6, RuleAction: allow, Egress: true,
+                  CidrBlock: !GetAtt PublicSubnet.CidrBlock, PortRange: { From: 32768, To: 65535 } }
+  PrivateNaclOutSvarB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PrivateNacl, RuleNumber: 110, Protocol: 6, RuleAction: allow, Egress: true,
+                  CidrBlock: !GetAtt PublicSubnetB.CidrBlock, PortRange: { From: 32768, To: 65535 } }
+
+  PrivateSubnetANacl:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetA, NetworkAclId: !Ref PrivateNacl }
+  PrivateSubnetBNacl:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetB, NetworkAclId: !Ref PrivateNacl }
+
+  # ---------------------------------------------------------
+  # Security groups (stateful). Kedjorna:
+  #   internet -> alb -> webb -> databas och EFS
+  #   min IP   -> bastion -> webb
+  # Regler som pekar bakat i kedjan ar egna resurser for att
+  # undvika cirkelberoenden.
+  # ---------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${Prefix}-alb-sg"
+      GroupDescription: "Load balancer: HTTP fran internet, ut bara till webbservrarna"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP fran internet }
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, DestinationSecurityGroupId: !Ref WebSecurityGroup, Description: HTTP och health checks till webbservrarna }
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-alb-sg" }]
+
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${Prefix}-bastion-sg"
+      GroupDescription: "Bastion: SSH in bara fran min IP, SSH ut bara till webbservrarna"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref MyIp, Description: SSH fran min IP }
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, DestinationSecurityGroupId: !Ref WebSecurityGroup, Description: SSH till webbservrarna }
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-bastion-sg" }]
+
+  # Inga inline-regler in: HTTP kommer bara fran ALB och SSH bara fran bastion
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${Prefix}-web-sg"
+      GroupDescription: "Webb: HTTP bara fran load balancern, SSH bara fran bastion"
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "HTTPS ut: dnf, WordPress, S3, Secrets Manager, SSM, CloudWatch" }
+        - { IpProtocol: tcp, FromPort: !Ref DbPort, ToPort: !Ref DbPort, DestinationSecurityGroupId: !Ref DbSecurityGroup, Description: Till databasen }
+        - { IpProtocol: tcp, FromPort: 2049, ToPort: 2049, DestinationSecurityGroupId: !Ref EfsSecurityGroup, Description: Till EFS }
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-web-sg" }]
+
+  WebHttpFranAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref WebSecurityGroup
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Description: HTTP bara fran load balancern
+
+  WebSshFranBastion:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref WebSecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      SourceSecurityGroupId: !Ref BastionSecurityGroup
+      Description: SSH bara fran bastion
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${Prefix}-db-sg"
+      GroupDescription: "Databas: bara fran webbservrarna, ingen utgaende trafik"
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: Ingen utgaende trafik }
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-db-sg" }]
+
+  DbFranWebb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DbSecurityGroup
+      IpProtocol: tcp
+      FromPort: !Ref DbPort
+      ToPort: !Ref DbPort
+      SourceSecurityGroupId: !Ref WebSecurityGroup
+      Description: Bara fran webbservrarna
+
+  EfsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${Prefix}-efs-sg"
+      GroupDescription: "EFS: NFS 2049 bara fran webbservrarna, ingen utgaende trafik"
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: Ingen utgaende trafik }
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-efs-sg" }]
+
+  EfsFranWebb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref EfsSecurityGroup
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      SourceSecurityGroupId: !Ref WebSecurityGroup
+      Description: NFS bara fran webbservrarna
+
+  # ---------------------------------------------------------
+  # VPC Flow Logs -> CloudWatch Logs (ACCEPT och REJECT)
+  # ---------------------------------------------------------
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/${Prefix}/flowlogs"
+      RetentionInDays: !Ref FlowLogDays
+
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: vpc-flow-logs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: skriv-flowlogs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !GetAtt FlowLogGroup.Arn
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-flowlog-role" }]
+
+  FlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref Vpc
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      MaxAggregationInterval: 60
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-flowlog" }]
+
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+    Export: { Name: !Sub "${Prefix}-vpc-id" }
+  PublicSubnetId:
+    Value: !Ref PublicSubnet
+    Export: { Name: !Sub "${Prefix}-public-subnet-id" }
+  PublicSubnetBId:
+    Value: !Ref PublicSubnetB
+    Export: { Name: !Sub "${Prefix}-public-subnet-b-id" }
+  MgmtSubnetId:
+    Value: !Ref MgmtSubnet
+    Export: { Name: !Sub "${Prefix}-mgmt-subnet-id" }
+  PrivateSubnetAId:
+    Value: !Ref PrivateSubnetA
+    Export: { Name: !Sub "${Prefix}-private-a-id" }
+  PrivateSubnetBId:
+    Value: !Ref PrivateSubnetB
+    Export: { Name: !Sub "${Prefix}-private-b-id" }
+  AlbSecurityGroupId:
+    Value: !Ref AlbSecurityGroup
+    Export: { Name: !Sub "${Prefix}-alb-sg-id" }
+  WebSecurityGroupId:
+    Value: !Ref WebSecurityGroup
+    Export: { Name: !Sub "${Prefix}-web-sg-id" }
+  BastionSecurityGroupId:
+    Value: !Ref BastionSecurityGroup
+    Export: { Name: !Sub "${Prefix}-bastion-sg-id" }
+  DbSecurityGroupId:
+    Value: !Ref DbSecurityGroup
+    Export: { Name: !Sub "${Prefix}-db-sg-id" }
+  EfsSecurityGroupId:
+    Value: !Ref EfsSecurityGroup
+    Export: { Name: !Sub "${Prefix}-efs-sg-id" }
+  DbPort:
+    Value: !Ref DbPort
+    Export: { Name: !Sub "${Prefix}-db-port" }
+  PublicNaclId:        { Value: !Ref PublicNacl }
+  MgmtNaclId:          { Value: !Ref MgmtNacl }
+  PrivateNaclId:       { Value: !Ref PrivateNacl }
+  PrivateRouteTableId: { Value: !Ref PrivateRouteTable }
+  MyIp:                { Value: !Ref MyIp }
+  FlowLogGroup:        { Value: !Ref FlowLogGroup }
