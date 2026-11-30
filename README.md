@@ -380,7 +380,39 @@ bash loggar.sh                    # kör de sparade loggfrågorna
 bash teardown.sh                  # övervakningen och hela v47
 ```
 
-**Filer:** [`overvakning.yaml`](v48/cloudformation/overvakning.yaml) · [`parametrar/`](v48/parametrar) · [`deploy.sh`](v48/scripts/deploy.sh) · [`verify.sh`](v48/scripts/verify.sh) · [`loggar.sh`](v48/scripts/loggar.sh) · [`teardown.sh`](v48/scripts/teardown.sh)
+**Varför central monitorering behövs i en skalbar miljö**
+- **Servrarna är tillfälliga.** Auto Scaling startar och tar bort servrar hela tiden. Loggar som bara ligger på servern försvinner när den termineras. Centralt finns de kvar i 7 dagar, även för en server som kraschade.
+- **Helheten är det som räknas.** Med 2–4 servrar som byts ut går det inte att logga in på "servern" och titta. CPU, minne och disk måste ses för hela gruppen, och loggarna måste gå att söka i över alla servrar samtidigt (Logs Insights).
+- **Skalningen bygger på mätvärden.** Target tracking styrs av CPU i CloudWatch. Utan mätvärden ingen automatisk skalning.
+- **Minne och disk syns inte utifrån.** EC2 mäter CPU men inte minne eller disk. En full disk eller ett minnesläckage stoppar WordPress utan att CPU-grafen visar något. Därför behövs agenten.
+- **Larm i stället för att titta.** Ingen sitter och tittar på grafer. Larm med tröskelvärden skickar mejl när något händer, och mejlet när larmet går tillbaka till OK visar att problemet är löst.
+- **Utifrån-perspektivet.** Servrarna kan vara friska medan sajten ändå är nere för besökarna (DNS, load balancer, databas). Canaryn mäter det besökaren ser.
+
+**Cloud native-strategi för Novatrix**
+
+Steg 1 är gjort: drift-uppgifter körs serverless. Canaryn är en Lambda-funktion som EventBridge startar var 5:e minut. Den har ingen server att patcha och kostar bara när den körs. Nästa kandidat är backupen: RDS egna snapshots via AWS Backup i stället för `mysqldump` från en webbserver.
+
+Steg 2 är att flytta **WordPress till containers på Amazon ECS med Fargate**. Jag väljer Fargate eftersom WordPress är en långlivad PHP-applikation med filer på disk. Den passar inte Lambda, och Novatrix är för litet för att driva ett eget Kubernetes-kluster (EKS).
+
+| Del idag (v47) | Med ECS Fargate |
+|---|---|
+| Launch template med user data som installerar WordPress vid varje start | En container-image med WordPress, teman och plugins, byggd i GitHub Actions och lagrad i ECR |
+| Auto Scaling-grupp med EC2 | ECS-tjänst med 2–4 tasks i två zoner, Service Auto Scaling på CPU eller anrop per target |
+| ALB → instanser | Samma ALB → tasks (target type `ip`) |
+| EFS monteras med fstab | EFS som volym i task-definitionen (stöds av Fargate) |
+| Hemligheter hämtas i user data | `secrets` i task-definitionen hämtar från Secrets Manager |
+| CloudWatch-agent installerad via SSM | Loggdrivern `awslogs` och Container Insights för CPU och minne per task |
+| Bastion och SSM för felsökning | ECS Exec, ingen bastion |
+
+- **Skalbarhet:** en task startar på sekunder i stället för cirka 3 minuter. WordPress är redan installerat i imagen, och inget operativsystem behöver starta. Storleken kan väljas finare (till exempel 0,25 vCPU och 0,5 GB).
+- **Kostnad:** betalning per vCPU och GB per sekund. Vid jämn last kostar det ungefär som två `t3.micro`. Vinsten kommer när det går att skala ner utanför kontorstid och slippa bastion och överdimensionerade servrar. Tasks i privata subnät behöver NAT eller VPC endpoints för att hämta images och skicka loggar, och det måste räknas in.
+- **Drift:** inga servrar att patcha och ingen agent att installera. Varje version är en image med en tagg. Utrullning sker med rolling deploy och circuit breaker som rullar tillbaka automatiskt, och återställning går till föregående tagg.
+
+Databasen ligger kvar i RDS, som redan är en hanterad tjänst. Bilder och statiska filer kan senare flyttas till S3 med CloudFront framför.
+
+**Resultat:** stacken med 31 resurser skapades från koden på cirka 3 minuter. Agenten installerades på alla fyra servrarna, som var igång efter belastningstestet. `verify.sh` gav **25 OK, 0 FEL**: agenten kör på varje server, minne och disk finns i CloudWatch, loggarna kommer fram med en loggström per server, alla 9 larmen är OK och prenumerationen är bekräftad. Canaryn svarade `{"uppe": 1, "status": 200, "ms": 148}`. `verify.sh --testlarm` gav ett ALARM-mejl inom en minut. Dashboarden visar CPU-toppen från `last.sh` och övergången från 2 till 4 servrar. `loggar.sh` hittade alla tre backuper, även en som gjordes innan agenten fanns, och inga fel i Apache eller PHP.
+
+**Filer:** [`overvakning.yaml`](v48/cloudformation/overvakning.yaml) · [`parametrar/`](v48/parametrar) · [`deploy.sh`](v48/scripts/deploy.sh) · [`verify.sh`](v48/scripts/verify.sh) · [`loggar.sh`](v48/scripts/loggar.sh) · [`teardown.sh`](v48/scripts/teardown.sh) · [`overvakning.svg`](v48/docs/overvakning.svg)
 
 ---
 
@@ -394,3 +426,4 @@ bash teardown.sh                  # övervakningen och hela v47
 | v45 | Hanterade tjänster (RDS, EFS) tar bort drift men kräver att man tänker på nätverk och åtkomst. Lösenord hör hemma i Secrets Manager, inte i filer. En backup som inte är testad är ingen backup. |
 | v46 | Med IaC blir miljön reproducerbar. Change sets visar vad som händer innan det körs. "Klar" ska betyda fungerande (`cfn-signal`). Drift detection hittar ändringar som gjorts vid sidan av koden. |
 | v47 | Fler servrar ger nya problem: delad lagring kräver lås, sessioner kräver samma nycklar. En hård krasch ger några sekunders fel innan health checken märker det, medan en planerad inskalning töms utan fel. Kostnaden styrs mest av antalet servrar och publika IPv4-adresser. |
+| v48 | Tillfälliga servrar kräver central loggning och övervakning. Minne och disk kräver en agent. Larm ska gå både vid fel och vid återhämtning. Canaryn mäter det besökaren ser. Containers på Fargate är nästa steg för WordPress, och serverless passar drift-uppgifter. |

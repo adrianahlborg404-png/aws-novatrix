@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 600" font-family="Inter, DejaVu Sans, sans-serif">
+  <defs>
+    <marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#334155"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; font-weight: 600; fill: #0f172a; }
+      .s  { font-size: 11px; fill: #334155; }
+      .l  { font-size: 10.5px; fill: #475569; }
+      .p  { font-size: 10.5px; font-weight: 600; fill: #1e3a5f; }
+      .h  { font-size: 11px; font-weight: 700; fill: #475569; letter-spacing: 0.5px; }
+      .a  { stroke: #334155; stroke-width: 1.6; fill: none; marker-end: url(#p); }
+      .d  { stroke: #334155; stroke-width: 1.4; fill: none; stroke-dasharray: 5 4; marker-end: url(#p); }
+    </style>
+  </defs>
+
+  <text x="20" y="30" class="h">KÄLLOR (v47-MILJÖN)</text>
+  <text x="375" y="30" class="h">CLOUDWATCH (CENTRALT)</text>
+  <text x="730" y="30" class="h">AVISERING OCH ÖVERSIKT</text>
+
+  <!-- SSM -->
+  <rect x="20" y="45" width="300" height="72" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.3"/>
+  <text x="170" y="67" text-anchor="middle" class="t">SSM State Manager</text>
+  <text x="170" y="85" text-anchor="middle" class="s">association mot taggen aws:autoscaling:groupName</text>
+  <text x="170" y="101" text-anchor="middle" class="s">installerar och startar agenten, även på nya servrar</text>
+  <path class="d" d="M170,117 L170,148"/>
+  <text x="178" y="137" class="p">konfiguration i Parameter Store</text>
+
+  <!-- ASG -->
+  <rect x="20" y="150" width="300" height="150" rx="8" fill="#ffffff" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="7 4"/>
+  <text x="170" y="171" text-anchor="middle" class="t">Auto Scaling-grupp (2–4 servrar)</text>
+  <rect x="35" y="182" width="130" height="104" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1.2"/>
+  <text x="100" y="202" text-anchor="middle" class="t">WordPress</text>
+  <text x="100" y="220" text-anchor="middle" class="s">CloudWatch-agent</text>
+  <text x="100" y="238" text-anchor="middle" class="l">minne, disk</text>
+  <text x="100" y="254" text-anchor="middle" class="l">Apache, PHP-FPM,</text>
+  <text x="100" y="270" text-anchor="middle" class="l">cloud-init, backup</text>
+  <rect x="175" y="182" width="130" height="104" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1.2"/>
+  <text x="240" y="202" text-anchor="middle" class="t">WordPress</text>
+  <text x="240" y="220" text-anchor="middle" class="s">CloudWatch-agent</text>
+  <text x="240" y="238" text-anchor="middle" class="l">samma konfiguration</text>
+  <text x="240" y="254" text-anchor="middle" class="l">en loggström</text>
+  <text x="240" y="270" text-anchor="middle" class="l">per server</text>
+
+  <rect x="20" y="320" width="145" height="62" rx="8" fill="#ffffff" stroke="#0f172a" stroke-width="1.2"/>
+  <text x="92" y="343" text-anchor="middle" class="t">Load balancer</text>
+  <text x="92" y="361" text-anchor="middle" class="s">anrop, 5xx, svarstid,</text>
+  <text x="92" y="375" text-anchor="middle" class="s">friska servrar</text>
+  <rect x="175" y="320" width="145" height="62" rx="8" fill="#ffffff" stroke="#0f172a" stroke-width="1.2"/>
+  <text x="247" y="343" text-anchor="middle" class="t">RDS MariaDB</text>
+  <text x="247" y="361" text-anchor="middle" class="s">CPU, anslutningar,</text>
+  <text x="247" y="375" text-anchor="middle" class="s">ledig lagring</text>
+
+  <!-- Canary -->
+  <rect x="20" y="420" width="300" height="160" rx="8" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="170" y="442" text-anchor="middle" class="t">Cloud native: serverless canary</text>
+  <rect x="35" y="455" width="120" height="50" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1.2"/>
+  <text x="95" y="476" text-anchor="middle" class="t">EventBridge</text>
+  <text x="95" y="493" text-anchor="middle" class="s">rate(5 minutes)</text>
+  <rect x="185" y="455" width="120" height="50" rx="6" fill="#ffffff" stroke="#0f172a" stroke-width="1.2"/>
+  <text x="245" y="476" text-anchor="middle" class="t">Lambda</text>
+  <text x="245" y="493" text-anchor="middle" class="s">novatrix-canary</text>
+  <path class="a" d="M155,480 L183,480"/>
+  <text x="170" y="530" text-anchor="middle" class="s">anropar sajten via load balancern som en besökare</text>
+  <text x="170" y="547" text-anchor="middle" class="s">uppe = 200 och WordPress-innehåll</text>
+  <text x="170" y="566" text-anchor="middle" class="l">ingen server att drifta, betalar bara per körning</text>
+
+  <!-- CloudWatch Logs -->
+  <rect x="375" y="45" width="300" height="170" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.4"/>
+  <text x="525" y="68" text-anchor="middle" class="t">CloudWatch Logs</text>
+  <text x="390" y="90" class="s">/novatrix/webb/apache-access · apache-error</text>
+  <text x="390" y="106" class="s">/novatrix/webb/php-fpm · cloud-init · backup</text>
+  <text x="400" y="122" class="l">en loggström per server · lagras 7 dagar</text>
+  <text x="390" y="146" class="s">Logs Insights, 4 sparade frågor:</text>
+  <text x="400" y="162" class="l">anrop per server och statuskod · populära sidor</text>
+  <text x="400" y="178" class="l">fel i Apache och PHP · backuper</text>
+  <text x="400" y="200" class="l">metric filters räknar 5xx och PHP Fatal</text>
+  <path class="a" d="M525,215 L525,248"/>
+
+  <!-- CloudWatch Metrics -->
+  <rect x="375" y="250" width="300" height="225" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.4"/>
+  <text x="525" y="273" text-anchor="middle" class="t">CloudWatch Metrics</text>
+  <text x="390" y="297" class="s">AWS/EC2 · CPU varje minut, per server och grupp</text>
+  <text x="390" y="315" class="s">CWAgent · mem_used_percent, disk_used_percent</text>
+  <text x="400" y="331" class="l">aggregerat per AutoScalingGroupName</text>
+  <text x="390" y="351" class="s">AWS/ApplicationELB · AWS/RDS</text>
+  <text x="390" y="371" class="s">Novatrix/Webb · Apache5xx, PhpFatal</text>
+  <text x="390" y="391" class="s">Novatrix/Canary · SiteUp, LatencyMs</text>
+  <line x1="390" y1="410" x2="660" y2="410" stroke="#bfdbfe"/>
+  <text x="525" y="430" text-anchor="middle" class="p">Larmen jämför mot tröskelvärden</text>
+  <text x="525" y="448" text-anchor="middle" class="l">CPU, minne och disk 80 %, 5xx, DB-lagring,</text>
+  <text x="525" y="463" text-anchor="middle" class="l">ohälsosam server, sajten nere</text>
+
+  <!-- Larm, SNS, mail, dashboard -->
+  <rect x="730" y="45" width="250" height="120" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.4"/>
+  <text x="855" y="68" text-anchor="middle" class="t">9 CloudWatch-larm</text>
+  <text x="745" y="90" class="l">cpu-hog · minne-hogt · disk-full</text>
+  <text x="745" y="106" class="l">server-ohalsosam · alb-5xx · webb-5xx</text>
+  <text x="745" y="122" class="l">db-cpu-hog · db-lagring-lag</text>
+  <text x="745" y="138" class="l">sajten-nere (canaryn)</text>
+  <text x="745" y="156" class="p">åtgärd både vid ALARM och vid OK</text>
+  <rect x="730" y="195" width="115" height="60" rx="8" fill="#ffffff" stroke="#0f172a" stroke-width="1.2"/>
+  <text x="787" y="219" text-anchor="middle" class="t">SNS</text>
+  <text x="787" y="237" text-anchor="middle" class="s">novatrix-larm</text>
+  <rect x="865" y="195" width="115" height="60" rx="8" fill="#ffffff" stroke="#0f172a" stroke-width="1.2"/>
+  <text x="922" y="219" text-anchor="middle" class="t">E-post</text>
+  <text x="922" y="237" text-anchor="middle" class="s">bekräftad</text>
+  <path class="a" d="M787,165 L787,193"/>
+  <path class="a" d="M845,225 L863,225"/>
+  <rect x="730" y="305" width="250" height="170" rx="8" fill="#ffffff" stroke="#0f172a" stroke-width="1.3"/>
+  <text x="855" y="328" text-anchor="middle" class="t">Dashboard novatrix-drift</text>
+  <text x="745" y="350" class="s">larmstatus för alla 9 larm</text>
+  <text x="745" y="368" class="s">trafik, antal servrar, svarstid</text>
+  <text x="745" y="386" class="s">CPU mot larmgränsen</text>
+  <text x="745" y="404" class="s">minne och disk från agenten</text>
+  <text x="745" y="422" class="s">databasen, canaryn</text>
+  <text x="745" y="440" class="s">anrop per server ur loggarna</text>
+  <text x="745" y="462" class="l">allt på ett ställe för driften</text>
+
+  <!-- pilar -->
+  <path class="a" d="M320,170 L373,170"/>
+  <path class="a" d="M320,280 L373,280"/>
+  <path class="a" d="M320,352 L373,352"/>
+  <path class="a" d="M305,480 L340,480 L340,455 L373,455"/>
+  <path class="a" d="M675,300 L702,300 L702,105 L728,105"/>
+  <path class="a" d="M675,400 L728,400"/>
+  <text x="326" y="164" class="p">loggar</text>
+  <text x="322" y="274" class="p" style="font-size:9.5px">mätvärden</text>
+</svg>

@@ -14,6 +14,7 @@
 # =============================================================
 set -uo pipefail
 export AWS_DEFAULT_REGION="eu-north-1"
+export TZ="Europe/Stockholm"   # CloudShell gar pa UTC, skriv ut svensk tid
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=../parametrar/novatrix.env
 source "../parametrar/novatrix.env"
@@ -30,7 +31,7 @@ OK=0; FEL=0
 resultat() {
   local s="OK"
   if [ "$2" = "$3" ]; then OK=$((OK+1)); else s="FEL"; FEL=$((FEL+1)); fi
-  printf "  %-54s forvantat %-11s fick %-11s [%s]\n" "$1" "$2" "$3" "$s"
+  printf "  %-54s forvantat %-15s fick %-15s [%s]\n" "$1" "$2" "$3" "$s"
 }
 pa_server() {  # instans-id kommando -> utskrift (SSM Run Command)
   local id
@@ -77,7 +78,7 @@ for id in "${SERVRAR[@]}"; do
   resultat "$id: agenten kor" running "$(pa_server "$id" \
     "/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a status | jq -r .status")"
   for m in mem_used_percent disk_used_percent; do
-    resultat "$id: matvarde $m i CloudWatch" JA "$([ "$(aws cloudwatch list-metrics --namespace CWAgent \
+    resultat "$id: $m i CloudWatch" JA "$([ "$(aws cloudwatch list-metrics --namespace CWAgent \
       --metric-name "$m" --dimensions "Name=InstanceId,Value=$id" --query 'length(Metrics)' --output text)" -gt 0 ] \
       && echo JA || echo NEJ)"
   done
